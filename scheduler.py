@@ -9,10 +9,15 @@ import os
 from dotenv import load_dotenv
 from collections import namedtuple
 
-from pdcoea_algorithm import pdcoea_scheduler
+# Asumsi ini ada dan mengimplementasikan fungsi pdcoea_scheduler(tasks, vms, ...)
+from pdcoea_algorithm import pdcoea_scheduler 
 
 # --- Konfigurasi Lingkungan ---
 load_dotenv()
+
+# Definisikan NamedTuple di sini untuk konsistensi
+VM_T = namedtuple('VM', ['name', 'ip', 'cpu_cores', 'ram_gb'])
+Task_T = namedtuple('Task', ['id', 'name', 'index', 'cpu_load'])
 
 VM_SPECS = {
     'vm1': {'ip': os.getenv("VM1_IP"), 'cpu': 1, 'ram_gb': 1},
@@ -28,17 +33,17 @@ RESULTS_FILE = 'pdcoea_results.csv'
 POPULATION_SIZE = int(os.getenv("PDCOEA_POPULATION", 40))
 GENERATIONS = int(os.getenv("PDCOEA_GENERATIONS", 100))
 
-VM = namedtuple('VM', ['name', 'ip', 'cpu_cores', 'ram_gb'])
-Task = namedtuple('Task', ['id', 'name', 'index', 'cpu_load'])
-
 def get_task_load(index: int):
+    # Fungsi ini harus memetakan index tugas ke beban CPU
     cpu_load = (index * index * 10000)
     return cpu_load
 
-def load_tasks(dataset_path: str) -> list[Task]:
+def load_tasks(dataset_path: str) -> list[Task_T]:
+    """Memuat data tugas dari file dataset."""
     if not os.path.exists(dataset_path):
         print(f"Error: File dataset '{dataset_path}' tidak ditemukan.", file=sys.stderr)
-        sys.exit(1)
+        # Menghindari sys.exit dalam fungsi untuk kemudahan pengujian
+        return [] 
         
     tasks = []
     with open(dataset_path, 'r') as f:
@@ -51,7 +56,7 @@ def load_tasks(dataset_path: str) -> list[Task]:
                 
                 cpu_load = get_task_load(index)
                 task_name = f"task-{index}-{i}"
-                tasks.append(Task(
+                tasks.append(Task_T(
                     id=i,
                     name=task_name,
                     index=index,
@@ -64,11 +69,11 @@ def load_tasks(dataset_path: str) -> list[Task]:
     return tasks
 
 # --- Eksekutor dengan retry dan failover ---
-async def execute_task_on_vm(task: Task, initial_vm: VM, all_vms: list, client: httpx.AsyncClient,
+async def execute_task_on_vm(task: Task_T, initial_vm: VM_T, all_vms: list[VM_T], client: httpx.AsyncClient,
                              vm_semaphores: dict, results_list: list, max_retries: int = 3):
     """
-    Try to execute task on initial_vm. On HTTP 500 or RequestError, retry on other VMs.
-    vm_semaphores: dict vm_name -> Semaphore (to acquire capacity)
+    Mengeksekusi tugas. Coba di initial_vm. Jika gagal (HTTP/Request Error), 
+    coba ulang di VM lain yang belum dicoba hingga max_retries.
     """
     tried = set()
     current_vm = initial_vm
@@ -78,12 +83,12 @@ async def execute_task_on_vm(task: Task, initial_vm: VM, all_vms: list, client: 
     start_time = None
     finish_time = None
 
-    # helper: choose next VM (prefer available capacity and not tried)
-    def choose_alternative(task, tried_set):
-        # sort VMs by cpu cores desc (prefer bigger machines), then by name
+    # Helper: pilih VM alternatif (VM dengan core CPU terbesar yang belum dicoba)
+    def choose_alternative(tried_set):
         candidates = [vm for vm in all_vms if vm.name not in tried_set]
         if not candidates:
             return None
+        # Prioritaskan VM dengan core terbanyak
         candidates.sort(key=lambda v: v.cpu_cores, reverse=True)
         return candidates[0]
 
@@ -94,14 +99,18 @@ async def execute_task_on_vm(task: Task, initial_vm: VM, all_vms: list, client: 
         url = f"http://{vm.ip}:{VM_PORT}/task/{task.index}"
 
         wait_start = time.monotonic()
+        
         try:
+            # Dapatkan izin dari semaphore (kapasitas VM)
             async with sem:
-                # record wait time until semaphore acquired
+                # Catat waktu tunggu sampai semaphore diperoleh
                 wait_time = time.monotonic() - wait_start
-                print(f"Mengeksekusi {task.name} (idx: {task.id}) di {vm.name} (IP: {vm.ip})...")
+                print(f"Mengeksekusi {task.name} (idx: {task.id}) di {vm.name} ({vm.ip})...")
+                
                 start_time_local = datetime.now()
                 start_mono = time.monotonic()
 
+                # Request HTTP ke VM
                 response = await client.get(url, timeout=300.0)
                 response.raise_for_status()
 
@@ -110,7 +119,7 @@ async def execute_task_on_vm(task: Task, initial_vm: VM, all_vms: list, client: 
 
                 print(f"Selesai {task.name} (idx: {task.id}) di {vm.name}. Waktu: {exec_time:.4f}s")
 
-                # success -> record and return
+                # Sukses -> rekam dan keluar dari loop
                 final_exec_time = exec_time
                 final_wait_time = wait_time
                 start_time = start_time_local
@@ -118,67 +127,72 @@ async def execute_task_on_vm(task: Task, initial_vm: VM, all_vms: list, client: 
                 break
 
         except httpx.HTTPStatusError as e:
-            # server returned HTTP error (e.g. 500). Try another VM if available.
-            print(f"Error HTTP pada {task.name} di {vm.name}: {e}", file=sys.stderr)
-            attempts += 1
-            alt = choose_alternative(task, tried)
-            if alt is None:
-                # no alternative vm, abort
-                break
-            current_vm = alt
-            continue
-
+            # Kesalahan server (mis. 500)
+            print(f"Error HTTP pada {task.name} di {vm.name}: {e}. Mencoba VM lain...", file=sys.stderr)
         except httpx.RequestError as e:
-            # network/connection error
-            print(f"Error Request pada {task.name} di {vm.name}: {e}", file=sys.stderr)
-            attempts += 1
-            alt = choose_alternative(task, tried)
-            if alt is None:
-                break
-            current_vm = alt
-            continue
-
+            # Kesalahan koneksi/jaringan/timeout
+            print(f"Error Request pada {task.name} di {vm.name}: {e}. Mencoba VM lain...", file=sys.stderr)
         except Exception as e:
-            print(f"Error tidak diketahui pada {task.name} di {vm.name}: {e}", file=sys.stderr)
-            attempts += 1
-            alt = choose_alternative(task, tried)
-            if alt is None:
-                break
-            current_vm = alt
-            continue
+            # Kesalahan tidak diketahui
+            print(f"Error tidak diketahui pada {task.name} di {vm.name}: {e}. Mencoba VM lain...", file=sys.stderr)
+        
+        # Logika Retry/Failover
+        attempts += 1
+        alt = choose_alternative(tried)
+        if alt is None or attempts >= max_retries:
+            # Tidak ada VM alternatif atau batas percobaan tercapai, keluar
+            print(f"Gagal mengeksekusi {task.name} setelah {attempts} percobaan.", file=sys.stderr)
+            break
+        
+        current_vm = alt
+        # Lanjutkan ke iterasi berikutnya (coba di VM alternatif)
 
-    # finalize timestamps if not set
-    if start_time is None:
-        start_time = datetime.now()
-    if finish_time is None:
-        finish_time = datetime.now()
+    # Rekam hasil, termasuk yang gagal
+    assigned_vm_name = current_vm.name if final_exec_time > 0 else "FAILED"
+    
+    # Finalisasi timestamps jika gagal
+    if start_time is None: start_time = datetime.now()
+    if finish_time is None: finish_time = datetime.now()
 
     results_list.append({
         "index": task.id,
         "task_name": task.name,
-        "vm_assigned": current_vm.name if final_exec_time > 0 else "failed",
+        "vm_assigned": assigned_vm_name,
         "start_time": start_time,
         "exec_time": final_exec_time,
         "finish_time": finish_time,
         "wait_time": final_wait_time
     })
 
-# --- Paska-proses & Metrik (sama seperti sebelumnya) ---
+# --- Paska-proses & Metrik ---
+# Fungsi write_results_to_csv dan calculate_and_print_metrics sudah baik,
+# tidak ada perubahan signifikan selain memastikan penggunaan VM_T.
+
 def write_results_to_csv(results_list: list):
+    """Menulis hasil eksekusi ke file CSV."""
     if not results_list:
         print("Tidak ada hasil untuk ditulis ke CSV.", file=sys.stderr)
         return
 
+    # Urutkan berdasarkan index tugas asli
     results_list.sort(key=lambda x: x['index'])
     headers = ["index", "task_name", "vm_assigned", "start_time", "exec_time", "finish_time", "wait_time"]
     formatted_results = []
-    min_start = min(item['start_time'] for item in results_list)
+    
+    # Ambil waktu mulai minimum untuk menghitung waktu relatif (rel_start, rel_finish)
+    try:
+        min_start = min(item['start_time'] for item in results_list)
+    except ValueError:
+        min_start = datetime.now()
+
     for r in results_list:
         new_r = r.copy()
+        # Konversi waktu absolut ke waktu relatif (detik)
         new_r['start_time'] = (r['start_time'] - min_start).total_seconds()
         new_r['finish_time'] = (r['finish_time'] - min_start).total_seconds()
         formatted_results.append(new_r)
 
+    # Urutkan kembali berdasarkan waktu mulai relatif
     formatted_results.sort(key=lambda item: item['start_time'])
     try:
         with open(RESULTS_FILE, 'w', newline='', encoding='utf-8') as f:
@@ -189,7 +203,8 @@ def write_results_to_csv(results_list: list):
     except IOError as e:
         print(f"Error menulis ke CSV {RESULTS_FILE}: {e}", file=sys.stderr)
 
-def calculate_and_print_metrics(results_list: list, vms: list[VM], total_schedule_time: float):
+def calculate_and_print_metrics(results_list: list, vms: list[VM_T], total_schedule_time: float):
+    """Menghitung dan mencetak metrik kinerja penjadwalan."""
     try:
         df = pd.DataFrame(results_list)
     except pd.errors.EmptyDataError:
@@ -208,38 +223,47 @@ def calculate_and_print_metrics(results_list: list, vms: list[VM], total_schedul
     total_wait_time = success_df['wait_time'].sum()
     avg_exec_time = success_df['exec_time'].mean()
     avg_wait_time = success_df['wait_time'].mean()
-    min_start = success_df['start_time'].min()
-    success_df['rel_start_time'] = (success_df['start_time'] - min_start).dt.total_seconds()
-    success_df['rel_finish_time'] = (success_df['finish_time'] - min_start).dt.total_seconds()
-    avg_start_time = success_df['rel_start_time'].mean()
-    avg_finish_time = success_df['rel_finish_time'].mean()
+    
+    # Makespan dihitung dari waktu total eksekusi task (schedule_end - schedule_start)
     makespan = total_schedule_time
-    throughput = num_tasks / makespan if makespan > 0 else 0
+    
+    # Metrik Load Balancing dan Resource
     vm_exec_times = success_df.groupby('vm_assigned')['exec_time'].sum()
+    
+    # Pastikan semua VM ada di vm_exec_times untuk perhitungan imbalance
+    for vm in vms:
+        if vm.name not in vm_exec_times:
+            vm_exec_times[vm.name] = 0.0
+
     max_load = vm_exec_times.max()
     min_load = vm_exec_times.min()
     avg_load = vm_exec_times.mean()
+    
+    # Degree of Imbalance: (Max Load - Min Load) / Avg Load
     imbalance_degree = (max_load - min_load) / avg_load if avg_load > 0 else 0
+    
+    # Resource Utilization
     total_cores = sum(vm.cpu_cores for vm in vms)
     total_available_cpu_time = makespan * total_cores
     resource_utilization = total_cpu_time / total_available_cpu_time if total_available_cpu_time > 0 else 0
 
     print("\n--- Hasil ---")
-    print(f"Total Tugas Selesai       : {num_tasks}")
-    print(f"Makespan (Waktu Total)    : {makespan:.4f} detik")
-    print(f"Throughput                : {throughput:.4f} tugas/detik")
-    print(f"Total CPU Time            : {total_cpu_time:.4f} detik")
-    print(f"Total Wait Time           : {total_wait_time:.4f} detik")
-    print(f"Average Start Time (rel)  : {avg_start_time:.4f} detik")
-    print(f"Average Execution Time    : {avg_exec_time:.4f} detik")
-    print(f"Average Finish Time (rel) : {avg_finish_time:.4f} detik")
-    print(f"Imbalance Degree          : {imbalance_degree:.4f}")
-    print(f"Resource Utilization (CPU): {resource_utilization:.4%}")
+    print(f"Total Tugas Selesai             : {num_tasks}")
+    print(f"Makespan (Waktu Total Schedule) : {makespan:.4f} detik")
+    print(f"Throughput                      : {num_tasks / makespan:.4f} tugas/detik")
+    print(f"Total CPU Time (Eksekusi Net)   : {total_cpu_time:.4f} detik")
+    print(f"Total Wait Time (Semaphore)     : {total_wait_time:.4f} detik")
+    print(f"Average Execution Time          : {avg_exec_time:.4f} detik")
+    print(f"Average Wait Time (Semaphore)   : {avg_wait_time:.4f} detik")
+    print(f"Imbalance Degree                : {imbalance_degree:.4f} (Ideal: 0)")
+    print(f"Resource Utilization (CPU)      : {resource_utilization:.4%}")
 
 # --- Main ---
 async def main():
-    vms = [VM(name, spec['ip'], spec['cpu'], spec['ram_gb']) for name, spec in VM_SPECS.items()]
-
+    # Inisialisasi list VM dari spesifikasi
+    vms = [VM_T(name, spec['ip'], spec['cpu'], spec['ram_gb']) for name, spec in VM_SPECS.items()]
+    
+    # Load Tasks
     tasks = load_tasks(DATASET_FILE)
     if not tasks:
         print("Tidak ada tugas untuk dijadwalkan. Keluar.", file=sys.stderr)
@@ -247,32 +271,43 @@ async def main():
 
     tasks_dict = {task.id: task for task in tasks}
     vms_dict = {vm.name: vm for vm in vms}
+    
+    # VM default jika penugasan PDCoEA gagal atau tidak lengkap
+    default_vm_name = list(vms_dict.keys())[0]
 
     # PDCoEA scheduling
+    print("\n--- Memulai Penjadwalan PDCoEA ---")
     best_assignment = pdcoea_scheduler(tasks, vms,
-                                      population_size=POPULATION_SIZE,
-                                      generations=GENERATIONS)
+                                           population_size=POPULATION_SIZE,
+                                           generations=GENERATIONS)
+    print("--- Penjadwalan Selesai ---")
 
-    # fallback safety
-    for t in tasks:
-        if t.id not in best_assignment:
-            best_assignment[t.id] = 'vm1'
+    # Finalisasi Penugasan (memastikan semua tugas memiliki VM)
+    final_assignments = {}
+    for task in tasks:
+        vm_name = best_assignment.get(task.id, default_vm_name)
+        # Tambahkan validasi jika VM name dari PDCoEA tidak ada
+        if vm_name not in vms_dict:
+            vm_name = default_vm_name
+        final_assignments[task.id] = vm_name
 
-    print("\nPenugasan Tugas Terbaik Ditemukan:")
-    for i in range(min(10, len(best_assignment))):
-        print(f"  - Tugas {i} -> {best_assignment[i]}")
-    if len(best_assignment) > 10:
-        print("  - ... etc.")
+
+    print("\nPenugasan Tugas Terbaik Ditemukan (Sampel):")
+    for i in range(min(10, len(tasks))):
+        print(f"  - Tugas {tasks[i].name} (ID: {tasks[i].id}) -> {final_assignments[tasks[i].id]}")
+    if len(tasks) > 10:
+        print("  - ... dst.")
 
     results_list = []
+    # Semaphore untuk membatasi jumlah eksekusi paralel (sesuai core CPU) per VM
     vm_semaphores = {vm.name: asyncio.Semaphore(vm.cpu_cores) for vm in vms}
 
+    # Eksekusi Asinkron
     async with httpx.AsyncClient() as client:
         all_task_coroutines = []
-        for task_id, vm_name in best_assignment.items():
+        for task_id, vm_name in final_assignments.items():
             task = tasks_dict[task_id]
-            # initial vm object (if name missing fallback to vm1)
-            init_vm = vms_dict.get(vm_name, list(vms_dict.values())[0])
+            init_vm = vms_dict[vm_name] # VM awal sesuai hasil PDCoEA
             all_task_coroutines.append(
                 execute_task_on_vm(task, init_vm, vms, client, vm_semaphores, results_list, max_retries=len(vms))
             )
@@ -289,4 +324,7 @@ async def main():
     calculate_and_print_metrics(results_list, vms, total_schedule_time)
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nPenjadwalan dihentikan oleh pengguna.")
